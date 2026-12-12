@@ -1,0 +1,30 @@
+name: Build APK
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: 8.7 }
+      - name: Fetch proot (aarch64) from Termux
+        run: |
+          B=https://packages.termux.dev/apt/termux-main
+          curl -s $B/dists/stable/main/binary-aarch64/Packages > P
+          get() { awk -v p="$1" '$1=="Package:"{m=($2==p)} m&&$1=="Filename:"{print $2}' P | head -1; }
+          mkdir -p x d; D=app/src/main/jniLibs/arm64-v8a
+          for pkg in proot libtalloc; do
+            curl -sL "$B/$(get $pkg)" -o x/$pkg.deb
+            (cd x && ar x $pkg.deb && tar xf data.tar.* -C ../d && rm -f data.tar.* control.tar.*)
+          done
+          mkdir -p $D
+          P=$(find d -name proot -type f | head -1); cp $P $D/libproot.so
+          cp $(find d -name loader -type f | head -1) $D/libproot-loader.so
+          cp $(find d -name 'libtalloc.so.2*' | head -1) $D/libtalloc.so
+          ls -l $D
+      - name: Build
+        run: gradle :app:assembleDebug
+      - uses: actions/upload-artifact@v4
+        with: { name: LinuxTerm-apk, path: app/build/outputs/apk/debug/app-debug.apk }
