@@ -17,8 +17,16 @@ import java.nio.file.Files
 class MainActivity : Activity() {
 
     // CHANGE ME: any arm64 rootfs .tar.gz (Ubuntu/Debian/Alpine/Kali "rootfs").
-    private val rootfsUrl =
-        "https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/ubuntu-base-24.04-base-arm64.tar.gz"
+    private val rootfsDir = "https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/"
+
+    // Finds the current file name (e.g. ubuntu-base-24.04.3-base-arm64.tar.gz) from the directory listing.
+    private fun resolveUrl(): String {
+        val html = URL(rootfsDir).readText()
+        val name = Regex("ubuntu-base-[0-9.]+-base-arm64\\.tar\\.gz").findAll(html)
+            .map { it.value }.distinct().sortedBy { v -> v.split(Regex("[^0-9]+")).filter { it.isNotEmpty() }.joinToString(".") { it.padStart(4, '0') } }
+            .lastOrNull() ?: throw Exception("No arm64 rootfs found at $rootfsDir")
+        return rootfsDir + name
+    }
 
     private lateinit var status: TextView
     private lateinit var progress: ProgressBar
@@ -61,7 +69,7 @@ class MainActivity : Activity() {
     private fun download() {
         val tmp = File(filesDir, "rootfs.part")
         var have = if (tmp.exists()) tmp.length() else 0L
-        val c = URL(rootfsUrl).openConnection() as HttpURLConnection
+        val c = URL(resolveUrl()).openConnection() as HttpURLConnection
         if (have > 0) c.setRequestProperty("Range", "bytes=$have-") // resume
         c.connect()
         if (c.responseCode == 200) have = 0
