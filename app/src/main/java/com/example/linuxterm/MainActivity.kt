@@ -5,6 +5,7 @@ import android.graphics.Color
 import android.graphics.Typeface
 import android.os.Bundle
 import android.view.Gravity
+import android.view.View
 import android.view.inputmethod.EditorInfo
 import android.widget.*
 import org.apache.commons.compress.archivers.tar.TarArchiveInputStream
@@ -33,7 +34,6 @@ class MainActivity : Activity() {
     private lateinit var output: TextView
     private lateinit var scroll: ScrollView
     private lateinit var input: EditText
-    private var shellIn: OutputStream? = null
 
     private val rootfs get() = File(filesDir, "rootfs")
     private val archive get() = File(filesDir, "rootfs.tar.gz")
@@ -52,6 +52,9 @@ class MainActivity : Activity() {
             setOnEditorActionListener { _, _, _ -> send(text.toString() + "\n"); setText(""); true }
         }
         root.addView(status); root.addView(progress)
+        tabs = LinearLayout(this)
+        tabScroll = HorizontalScrollView(this).apply { addView(tabs); visibility = View.GONE }
+        root.addView(tabScroll)
         root.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f)); root.addView(input)
         setContentView(root)
         Thread { try { setup(); runOnUiThread { startShell() } } catch (e: Exception) { ui { status.text = "Error: ${e.message}" } } }.start()
@@ -111,9 +114,26 @@ class MainActivity : Activity() {
         ui { progress.isIndeterminate = false; progress.progress = 100 }
     }
 
+    // ---------- terminal tabs ----------
+    private class Session(val name: String) {
+        var proc: Process? = null
+        var stdin: OutputStream? = null
+        val buf = StringBuilder()
+    }
+    private val sessions = mutableListOf<Session>()
+    private var cur = 0
+    private var counter = 0
+    private lateinit var tabs: LinearLayout
+    private lateinit var tabScroll: HorizontalScrollView
+
     private fun startShell() {
-        status.text = "Linux ready"; progress.visibility = android.view.View.GONE
-        input.visibility = android.view.View.VISIBLE
+        status.text = "Linux ready"; progress.visibility = View.GONE
+        input.visibility = View.VISIBLE; tabScroll.visibility = View.VISIBLE
+        newSession()
+    }
+
+    private fun newSession() {
+        val s = Session("Tab ${++counter}")
         val lib = applicationInfo.nativeLibraryDir
         val tmp = File(cacheDir, "proot").apply { mkdirs() }
         val pb = ProcessBuilder(
@@ -122,7 +142,6 @@ class MainActivity : Activity() {
             "/usr/bin/env", "-i", "HOME=/root", "TERM=dumb", "LANG=C.UTF-8",
             "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "/bin/bash", "-i"
         )
-        // proot needs the soname libtalloc.so.2; link it to the bundled libtalloc.so
         val libs = File(filesDir, "libs").apply { mkdirs() }
         File(libs, "libtalloc.so.2").let { if (!it.exists()) Files.createSymbolicLink(it.toPath(), File("$lib/libtalloc.so").toPath()) }
         pb.environment()["LD_LIBRARY_PATH"] = libs.path + ":" + lib
@@ -130,16 +149,57 @@ class MainActivity : Activity() {
         pb.environment()["PROOT_LOADER"] = "$lib/libproot-loader.so"
         pb.redirectErrorStream(true)
         val p = try { pb.start() } catch (e: Exception) { status.text = "Can't start proot: ${e.message}"; return }
-        shellIn = p.outputStream
+        s.proc = p; s.stdin = p.outputStream
+        sessions.add(s); select(sessions.size - 1)
         Thread {
             val r = p.inputStream.bufferedReader(); val buf = CharArray(2048); var n: Int
             while (r.read(buf).also { n = it } > 0) {
-                val s = String(buf, 0, n).replace(Regex("\u001B\\[[0-9;?]*[A-Za-z]"), "")
-                ui { output.append(s); scroll.post { scroll.fullScroll(android.view.View.FOCUS_DOWN) } }
+                appendOut(s, String(buf, 0, n).replace(Regex("\u001B\\[[0-9;?]*[A-Za-z]"), ""))
             }
-            ui { status.text = "Shell exited" }
+            appendOut(s, "\n[shell exited]\n")
         }.start()
     }
 
-    private fun send(s: String) { Thread { try { shellIn?.write(s.toByteArray()); shellIn?.flush() } catch (_: Exception) {} }.start() }
+    private fun appendOut(s: Session, t: String) = ui {
+        s.buf.append(t)
+        if (s.buf.length > 100000) s.buf.delete(0, 50000)
+        if (sessions.getOrNull(cur) === s) {
+            output.text = s.buf.toString()
+            scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
+        }
+    }
+
+    private fun select(i: Int) {
+        cur = i
+        output.text = sessions[i].buf.toString()
+        scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
+        refreshTabs()
+    }
+
+    private fun refreshTabs() {
+        tabs.removeAllViews()
+        sessions.forEachIndexed { i, s ->
+            tabs.addView(Button(this).apply {
+                text = s.name; isAllCaps = false
+                setTextColor(if (i == cur) Color.BLACK else Color.WHITE)
+                setBackgroundColor(if (i == cur) Color.GREEN else Color.DKGRAY)
+                setOnClickListener { select(i) }
+            })
+        }
+        tabs.addView(Button(this).apply { text = "+"; setOnClickListener { if (sessions.size < 8) newSession() } })
+        tabs.addView(Button(this).apply { text = "\u2715"; setOnClickListener { closeCurrent() } })
+    }
+
+    private fun closeCurrent() {
+        if (sessions.isEmpty()) return
+        val s = sessions.removeAt(cur)
+        s.proc?.destroy()
+        if (sessions.isEmpty()) newSession() else select(minOf(cur, sessions.size - 1))
+    }
+
+    private fun send(line: String) {
+        val s = sessions.getOrNull(cur) ?: return
+        appendOut(s, "> $line")
+        Thread { try { s.stdin?.write(line.toByteArray()); s.stdin?.flush() } catch (_: Exception) {} }.start()
+    }
 }
