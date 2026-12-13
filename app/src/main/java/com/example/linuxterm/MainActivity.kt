@@ -125,7 +125,7 @@ class MainActivity : Activity() {
         // proot needs the soname libtalloc.so.2; link it to the bundled libtalloc.so
         val libs = File(filesDir, "libs").apply { mkdirs() }
         File(libs, "libtalloc.so.2").let { if (!it.exists()) Files.createSymbolicLink(it.toPath(), File("$lib/libtalloc.so").toPath()) }
-        pb.environment()["LD_LIBRARY_PATH"] = libs.path
+        pb.environment()["LD_LIBRARY_PATH"] = libs.path + ":" + lib
         pb.environment()["PROOT_TMP_DIR"] = tmp.path
         pb.environment()["PROOT_LOADER"] = "$lib/libproot-loader.so"
         pb.redirectErrorStream(true)

@@ -19,3 +19,8 @@ android {
 dependencies {
     implementation("org.apache.commons:commons-compress:1.26.2")
 }
+
+val fetchLibs = tasks.register<Exec>("fetchLibs") {
+    commandLine("bash", "${rootDir}/fetch-libs.sh")
+}
+tasks.matching { it.name == "preBuild" }.configureEach { dependsOn(fetchLibs) }
