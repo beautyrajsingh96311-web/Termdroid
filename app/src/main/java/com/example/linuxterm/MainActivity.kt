@@ -18,6 +18,8 @@ import org.apache.commons.compress.compressors.xz.XZCompressorInputStream
 import java.io.*
 import java.net.HttpURLConnection
 import java.net.URL
+import java.nio.ByteBuffer
+import java.nio.channels.FileChannel
 import java.nio.file.Files
 
 class MainActivity : Activity() {
@@ -66,9 +68,10 @@ class MainActivity : Activity() {
             orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER; visibility = View.GONE
             addView(Button(this@MainActivity).apply { text = "Download Ubuntu (recommended)"; isAllCaps = false; setOnClickListener { beginInstall(null) } })
             addView(Button(this@MainActivity).apply { text = "Use my own Linux file"; isAllCaps = false; setOnClickListener { pickFile() } })
+            addView(Button(this@MainActivity).apply { text = "Use an ISO (arm64 live ISO)"; isAllCaps = false; setOnClickListener { pickIso() } })
             addView(TextView(this@MainActivity).apply {
                 setTextColor(Color.GRAY); gravity = Gravity.CENTER; setPadding(24, 16, 24, 0)
-                text = "Your own Linux must be an arm64 root filesystem archive (.tar.gz, .tar.xz, .tar.bz2 or .tar)."
+                text = "Own Linux: an arm64 root filesystem archive (.tar.gz, .tar.xz, .tar.bz2, .tar), or an arm64 live ISO (Ubuntu, Debian, Kali)."
             })
         }
         root.addView(status); root.addView(progress); root.addView(tabScroll)
@@ -90,7 +93,9 @@ class MainActivity : Activity() {
     @Deprecated("fine here")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
-        if (requestCode == 1 && resultCode == RESULT_OK) data?.data?.let { beginInstall(it) }
+        if (resultCode != RESULT_OK) return
+        if (requestCode == 1) data?.data?.let { beginInstall(it) }
+        if (requestCode == 2) data?.data?.let { startIso(it) }
     }
 
     private fun beginInstall(uri: Uri?) {
@@ -172,6 +177,11 @@ class MainActivity : Activity() {
                 e = tar.nextTarEntry
             }
         }
+        finalizeRoot()
+        ui { progress.isIndeterminate = false; progress.progress = 100 }
+    }
+
+    private fun finalizeRoot() {
         fun hasRoot() = Files.exists(File(rootfs, "bin").toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS) || File(rootfs, "usr").exists()
         if (!hasRoot()) { // archive wrapped in one top-level folder: move its contents up
             val kids = rootfs.listFiles() ?: emptyArray()
@@ -183,7 +193,185 @@ class MainActivity : Activity() {
         if (!hasRoot()) throw Exception("That doesn't look like a Linux root filesystem (no /bin or /usr).")
         File(rootfs, "etc").mkdirs()
         File(rootfs, "etc/resolv.conf").apply { delete(); writeText("nameserver 8.8.8.8\nnameserver 1.1.1.1\n") }
-        ui { progress.isIndeterminate = false; progress.progress = 100 }
+        // refuse images built for PC processors
+        val probe = listOf("usr/bin/env", "bin/sh", "usr/bin/sh").map { File(rootfs, it) }.firstOrNull { it.isFile }
+        if (probe != null) {
+            val h = ByteArray(20); FileInputStream(probe).use { it.read(h) }
+            val m = h[18].toInt() and 0xff
+            if (h[0] == 0x7f.toByte() && (m == 0x3E || m == 0x03)) throw Exception("This Linux is built for PCs (x86), not for your phone's arm64 processor.")
+        }
+    }
+
+    // ---------- ISO import (arm64 live ISOs: Ubuntu, Debian, Kali...) ----------
+    private class SqFile(val dir: String, val name: String, val lba: Long, val size: Long)
+    private class IsoEntry(val name: String, val lba: Long, var size: Long, val isDir: Boolean)
+
+    private class Iso(private val ch: FileChannel) {
+        private var joliet = false
+        private var rootLba = 0L
+        private var rootSize = 0L
+
+        private fun le32(d: ByteArray, o: Int): Long =
+            (d[o].toLong() and 0xff) or ((d[o + 1].toLong() and 0xff) shl 8) or
+            ((d[o + 2].toLong() and 0xff) shl 16) or ((d[o + 3].toLong() and 0xff) shl 24)
+
+        private fun readAt(pos: Long, len: Int): ByteArray {
+            val bb = ByteBuffer.allocate(len); var p = pos
+            while (bb.hasRemaining()) { val n = ch.read(bb, p); if (n < 0) break; p += n }
+            return bb.array()
+        }
+
+        init {
+            var sector = 16L
+            while (sector < 64) {
+                val d = readAt(sector * 2048, 2048)
+                if (String(d, 1, 5, Charsets.US_ASCII) != "CD001") throw Exception("This isn't a valid ISO file")
+                val type = d[0].toInt()
+                if (type == 255) break
+                if (type == 1 && !joliet) { rootLba = le32(d, 158); rootSize = le32(d, 166) }
+                if (type == 2 && d[88] == '%'.code.toByte() && d[89] == '/'.code.toByte()) { joliet = true; rootLba = le32(d, 158); rootSize = le32(d, 166) }
+                sector++
+            }
+            if (rootLba == 0L) throw Exception("Can't read this ISO")
+        }
+
+        private fun list(lba: Long, size: Long): List<IsoEntry> {
+            val data = readAt(lba * 2048, size.toInt())
+            val out = ArrayList<IsoEntry>(); var i = 0; var pendingMulti = false
+            while (i < data.size) {
+                val len = data[i].toInt() and 0xff
+                if (len == 0) { i = (i / 2048 + 1) * 2048; continue }
+                val nameLen = data[i + 32].toInt() and 0xff
+                val nb = data.copyOfRange(i + 33, i + 33 + nameLen)
+                val flags = data[i + 25].toInt()
+                if (!(nameLen == 1 && (nb[0].toInt() == 0 || nb[0].toInt() == 1))) {
+                    var name = if (joliet) String(nb, Charsets.UTF_16BE) else String(nb, Charsets.US_ASCII).lowercase()
+                    name = name.substringBefore(';').removeSuffix(".")
+                    val sz = le32(data, i + 10)
+                    if (pendingMulti && out.isNotEmpty() && out.last().name == name) out.last().size += sz
+                    else out.add(IsoEntry(name, le32(data, i + 2), sz, (flags and 2) != 0))
+                    pendingMulti = (flags and 0x80) != 0
+                }
+                i += len
+            }
+            return out
+        }
+
+        private fun dir(path: String): List<IsoEntry>? {
+            var lba = rootLba; var size = rootSize
+            for (seg in path.split("/").filter { it.isNotEmpty() }) {
+                val e = list(lba, size).firstOrNull { it.isDir && it.name.equals(seg, true) } ?: return null
+                lba = e.lba; size = e.size
+            }
+            return list(lba, size)
+        }
+
+        fun checkArch() {
+            val efi = dir("EFI/BOOT")?.map { it.name.lowercase() } ?: return
+            if (efi.any { it.contains("x64") } && efi.none { it.contains("aa64") })
+                throw Exception("This ISO is for PCs (x86_64). Your phone needs an arm64 ISO.")
+        }
+
+        fun squashfsFiles(): List<SqFile> = listOf("casper", "live").flatMap { d ->
+            (dir(d) ?: emptyList()).filter { !it.isDir && it.name.endsWith(".squashfs", true) }.map { SqFile(d, it.name, it.lba, it.size) }
+        }
+    }
+
+    private fun pickIso() {
+        startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply { addCategory(Intent.CATEGORY_OPENABLE); type = "*/*" }, 2)
+    }
+
+    private fun fail(e: Exception) {
+        status.text = "Error: ${e.message}"; progress.visibility = View.GONE; chooser.visibility = View.VISIBLE
+    }
+
+    private fun startIso(uri: Uri) {
+        chooser.visibility = View.GONE; progress.visibility = View.VISIBLE; progress.isIndeterminate = true
+        status.text = "Reading ISO…"
+        Thread {
+            try {
+                val items = contentResolver.openFileDescriptor(uri, "r")!!.use { pfd ->
+                    val iso = Iso(FileInputStream(pfd.fileDescriptor).channel)
+                    iso.checkArch()
+                    iso.squashfsFiles()
+                }
+                if (items.isEmpty()) throw Exception("No system image found in this ISO. Supported: Ubuntu, Debian, Kali and similar arm64 live ISOs.")
+                val auto = items.firstOrNull { it.name.equals("filesystem.squashfs", true) }
+                if (auto != null) runIsoInstall(uri, items, auto)
+                else ui {
+                    AlertDialog.Builder(this).setTitle("Which system image?")
+                        .setItems(items.map { "${it.name} (${it.size shr 20} MB)" }.toTypedArray()) { _, w -> Thread { runIsoInstall(uri, items, items[w]) }.start() }
+                        .setNegativeButton("Cancel") { _, _ -> status.text = "Choose a Linux to use"; progress.visibility = View.GONE; chooser.visibility = View.VISIBLE }
+                        .show()
+                }
+            } catch (e: Exception) { ui { fail(e) } }
+        }.start()
+    }
+
+    private fun runIsoInstall(uri: Uri, items: List<SqFile>, target: SqFile) {
+        val layer = File(filesDir, "layer.squashfs")
+        try {
+            val lib = applicationInfo.nativeLibraryDir
+            if (!File(lib, "libunsquashfs.so").exists()) throw Exception("ISO import isn't available in this build.")
+            // layered ISOs (Ubuntu desktop): minimal.squashfs -> minimal.standard.squashfs -> minimal.standard.live.squashfs
+            val parts = target.name.substringBeforeLast(".").split(".")
+            val chain = (1..parts.size).mapNotNull { k ->
+                val n = parts.take(k).joinToString(".") + ".squashfs"
+                items.firstOrNull { it.dir == target.dir && it.name.equals(n, true) }
+            }
+            val total = chain.sumOf { it.size }
+            if (filesDir.usableSpace < total * 7 / 2) throw Exception("Not enough free storage. Need about ${total * 7 / 2 shr 30} GB free.")
+            rmrf(rootfs); rootfs.mkdirs()
+            contentResolver.openFileDescriptor(uri, "r")!!.use { pfd ->
+                val ch = FileInputStream(pfd.fileDescriptor).channel
+                chain.forEachIndexed { idx, f ->
+                    copyRange(ch, f, layer, "Copying ${f.name} (${idx + 1}/${chain.size})")
+                    ui { status.text = "Extracting ${f.name}… this can take a long time"; progress.isIndeterminate = true }
+                    unsquash(layer, rootfs)
+                    layer.delete()
+                }
+            }
+            finalizeRoot(); marker.writeText("1")
+            ui { startShell() }
+        } catch (e: Exception) {
+            layer.delete(); if (!marker.exists()) rmrf(rootfs)
+            ui { fail(e) }
+        }
+    }
+
+    private fun copyRange(ch: FileChannel, f: SqFile, dest: File, label: String) {
+        val buf = ByteBuffer.allocate(1 shl 20)
+        var pos = f.lba * 2048; var left = f.size; val total = f.size
+        FileOutputStream(dest).use { out ->
+            while (left > 0) {
+                buf.clear(); if (left < buf.capacity()) buf.limit(left.toInt())
+                val n = ch.read(buf, pos); if (n <= 0) throw Exception("The ISO file ended early")
+                out.write(buf.array(), 0, n); pos += n; left -= n
+                val pct = ((total - left) * 100 / total).toInt(); val done = (total - left) shr 20
+                ui { progress.isIndeterminate = false; progress.progress = pct; status.text = "$label: $done / ${total shr 20} MB" }
+            }
+        }
+    }
+
+    private fun unsquash(file: File, dest: File) {
+        val lib = applicationInfo.nativeLibraryDir
+        val libs = File(filesDir, "sqlibs").apply { mkdirs() }
+        try {
+            assets.open("sonames.txt").bufferedReader().forEachLine { l ->
+                val p = l.trim().split(" ")
+                if (p.size == 2) { val link = File(libs, p[0]); link.delete(); Files.createSymbolicLink(link.toPath(), File("$lib/${p[1]}").toPath()) }
+            }
+        } catch (_: Exception) {}
+        val pb = ProcessBuilder("$lib/libunsquashfs.so", "-f", "-no-progress", "-no-xattrs", "-d", dest.path, file.path)
+        pb.environment()["LD_LIBRARY_PATH"] = libs.path + ":" + lib
+        pb.redirectErrorStream(true)
+        val p = pb.start()
+        val tail = ArrayDeque<String>()
+        p.inputStream.bufferedReader().forEachLine { l -> tail.addLast(l); if (tail.size > 6) tail.removeFirst() }
+        val code = p.waitFor()
+        // device-node errors are expected without root; only fail if nothing was extracted
+        if (code != 0 && !File(dest, "usr").exists() && !File(dest, "bin").exists())
+            throw Exception("Extraction failed: " + tail.joinToString(" ").take(300))
     }
 
     // rm -rf without following symlinks

@@ -25,3 +25,9 @@ val fetchLibs = tasks.register<Exec>("fetchLibs") {
     commandLine("bash", "${rootDir}/fetch-libs.sh")
 }
 tasks.matching { it.name == "preBuild" }.configureEach { dependsOn(fetchLibs) }
+
+val fetchSquash = tasks.register<Exec>("fetchSquash") {
+    commandLine("bash", "${rootDir}/fetch-squash.sh")
+    isIgnoreExitValue = true   // never break the app build if this optional piece fails
+}
+tasks.matching { it.name == "preBuild" }.configureEach { dependsOn(fetchSquash) }
