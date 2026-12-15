@@ -45,6 +45,8 @@ class MainActivity : Activity() {
         progress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply { max = 100 }
         output = TextView(this).apply { setTextColor(Color.GREEN); typeface = Typeface.MONOSPACE; textSize = 12f; setTextIsSelectable(true) }
         scroll = ScrollView(this).apply { addView(output) }
+        // scroll to the bottom whenever the text grows (runs after layout, so it's reliable)
+        output.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> scroll.scrollTo(0, output.bottom) }
         input = EditText(this).apply {
             setTextColor(Color.WHITE); typeface = Typeface.MONOSPACE; hint = "$ command"
             setHintTextColor(Color.GRAY); imeOptions = EditorInfo.IME_ACTION_SEND; setSingleLine()
@@ -165,14 +167,14 @@ class MainActivity : Activity() {
         if (s.buf.length > 100000) s.buf.delete(0, 50000)
         if (sessions.getOrNull(cur) === s) {
             output.text = s.buf.toString()
-            scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
+            scroll.post { scroll.scrollTo(0, output.bottom) }
         }
     }
 
     private fun select(i: Int) {
         cur = i
         output.text = sessions[i].buf.toString()
-        scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
+        scroll.post { scroll.scrollTo(0, output.bottom) }
         refreshTabs()
     }
 
