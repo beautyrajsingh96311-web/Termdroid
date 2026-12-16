@@ -2,7 +2,13 @@ package com.example.linuxterm
 
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
+import android.content.res.ColorStateList
+import android.graphics.drawable.GradientDrawable
+import android.text.InputType
 import android.graphics.Color
 import android.graphics.Typeface
 import android.net.Uri
@@ -41,6 +47,21 @@ class MainActivity : Activity() {
     private lateinit var scroll: ScrollView
     private lateinit var input: EditText
     private lateinit var chooser: LinearLayout
+    private lateinit var chooserHost: ScrollView
+    private lateinit var hero: LinearLayout
+    private lateinit var termPanel: FrameLayout
+    private lateinit var bottomBar: LinearLayout
+    private var fontSp = 13f
+    private val history = mutableListOf<String>()
+    private var histIdx = 0
+
+    private val BG = Color.parseColor("#0B0F14")
+    private val SURFACE = Color.parseColor("#151B23")
+    private val PANEL = Color.parseColor("#0D1117")
+    private val BORDER = Color.parseColor("#263041")
+    private val ACCENT = Color.parseColor("#3DDC84")
+    private val TEXT = Color.parseColor("#E6EDF3")
+    private val MUTED = Color.parseColor("#8B949E")
     private lateinit var tabs: LinearLayout
     private lateinit var tabScroll: HorizontalScrollView
 
@@ -48,37 +69,144 @@ class MainActivity : Activity() {
     private val archive get() = File(filesDir, "rootfs.tar.gz")
     private val marker get() = File(filesDir, "installed")
 
+    private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+    private fun box(fill: Int, r: Int, stroke: Int? = null) = GradientDrawable().apply {
+        setColor(fill); cornerRadius = dp(r).toFloat(); if (stroke != null) setStroke(dp(1), stroke)
+    }
+
+    private fun chip(label: String, sel: Boolean = false, fg: Int = MUTED, onClick: () -> Unit) = TextView(this).apply {
+        text = label; textSize = 13f; gravity = Gravity.CENTER
+        setTextColor(if (sel) Color.BLACK else fg)
+        background = box(if (sel) ACCENT else SURFACE, 18, if (sel) null else BORDER)
+        setPadding(dp(14), dp(8), dp(14), dp(8))
+        layoutParams = LinearLayout.LayoutParams(-2, -2).apply { setMargins(0, 0, dp(6), 0) }
+        setOnClickListener { onClick() }
+    }
+
+    private fun card(emoji: String, title: String, sub: String, onClick: () -> Unit) = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+        background = box(SURFACE, 16, BORDER); setPadding(dp(16), dp(16), dp(16), dp(16))
+        layoutParams = LinearLayout.LayoutParams(-1, -2).apply { setMargins(0, 0, 0, dp(12)) }
+        addView(TextView(context).apply { text = emoji; textSize = 28f; setPadding(0, 0, dp(16), 0) })
+        addView(LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(TextView(context).apply { text = title; textSize = 16f; setTypeface(null, Typeface.BOLD); setTextColor(TEXT) })
+            addView(TextView(context).apply { text = sub; textSize = 12f; setTextColor(MUTED); setPadding(0, dp(2), 0, 0) })
+        })
+        setOnClickListener { onClick() }
+    }
+
+    private fun showChooser(on: Boolean) {
+        chooserHost.visibility = if (on) View.VISIBLE else View.GONE
+        hero.visibility = if (on) View.GONE else View.VISIBLE
+        if (on) { status.setTextColor(MUTED); termPanel.visibility = View.GONE }
+    }
+
+    private fun doSend() { val t = input.text.toString(); send(t + "\n"); input.setText("") }
+
+    private fun histMove(d: Int) {
+        if (history.isEmpty()) return
+        histIdx = (histIdx + d).coerceIn(0, history.size)
+        input.setText(if (histIdx < history.size) history[histIdx] else ""); input.setSelection(input.text.length)
+    }
+
     override fun onCreate(b: Bundle?) {
         super.onCreate(b)
-        val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(Color.BLACK); setPadding(16, 48, 16, 16) }
-        status = TextView(this).apply { setTextColor(Color.WHITE) }
-        progress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply { max = 100; visibility = View.GONE }
-        output = TextView(this).apply { setTextColor(Color.GREEN); typeface = Typeface.MONOSPACE; textSize = 12f; setTextIsSelectable(true) }
-        scroll = ScrollView(this).apply { addView(output) }
-        output.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> scroll.scrollTo(0, output.bottom) }
-        input = EditText(this).apply {
-            setTextColor(Color.WHITE); typeface = Typeface.MONOSPACE; hint = "$ command"
-            setHintTextColor(Color.GRAY); imeOptions = EditorInfo.IME_ACTION_SEND; setSingleLine()
-            visibility = View.GONE
-            setOnEditorActionListener { _, _, _ -> send(text.toString() + "\n"); setText(""); true }
+        window.statusBarColor = BG; window.navigationBarColor = BG
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; setBackgroundColor(BG)
+            setPadding(dp(14), dp(10), dp(14), dp(10)); fitsSystemWindows = true
         }
+        // header
+        status = TextView(this).apply { textSize = 12f; setTextColor(MUTED) }
+        val logo = TextView(this).apply {
+            text = ">_"; typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD); textSize = 16f
+            setTextColor(Color.BLACK); gravity = Gravity.CENTER; background = box(ACCENT, 12)
+            layoutParams = LinearLayout.LayoutParams(dp(40), dp(40)).apply { setMargins(0, 0, dp(12), 0) }
+        }
+        val titles = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(TextView(this@MainActivity).apply { text = "LinuxTerm"; textSize = 20f; setTypeface(null, Typeface.BOLD); setTextColor(TEXT) })
+            addView(status)
+        }
+        val header = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL; setPadding(0, dp(4), 0, dp(12)); addView(logo); addView(titles) }
+        progress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100; visibility = View.GONE
+            progressTintList = ColorStateList.valueOf(ACCENT); progressBackgroundTintList = ColorStateList.valueOf(BORDER)
+            indeterminateTintList = ColorStateList.valueOf(ACCENT)
+            layoutParams = LinearLayout.LayoutParams(-1, dp(6)).apply { setMargins(0, 0, 0, dp(10)) }
+        }
+        // tabs
         tabs = LinearLayout(this)
-        tabScroll = HorizontalScrollView(this).apply { addView(tabs); visibility = View.GONE }
-        chooser = LinearLayout(this).apply {
+        tabScroll = HorizontalScrollView(this).apply { addView(tabs); isHorizontalScrollBarEnabled = false; setPadding(0, 0, 0, dp(10)); visibility = View.GONE }
+        // setup hero (shown while installing)
+        hero = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER; visibility = View.GONE
-            addView(Button(this@MainActivity).apply { text = "Download Ubuntu (recommended)"; isAllCaps = false; setOnClickListener { beginInstall(null) } })
-            addView(Button(this@MainActivity).apply { text = "Use my own Linux file"; isAllCaps = false; setOnClickListener { pickFile() } })
-            addView(Button(this@MainActivity).apply { text = "Use an ISO (arm64 live ISO)"; isAllCaps = false; setOnClickListener { pickIso() } })
-            addView(TextView(this@MainActivity).apply {
-                setTextColor(Color.GRAY); gravity = Gravity.CENTER; setPadding(24, 16, 24, 0)
-                text = "Own Linux: an arm64 root filesystem archive (.tar.gz, .tar.xz, .tar.bz2, .tar), or an arm64 live ISO (Ubuntu, Debian, Kali)."
-            })
+            addView(TextView(this@MainActivity).apply { text = "\uD83D\uDC27"; textSize = 64f; gravity = Gravity.CENTER })
+            addView(TextView(this@MainActivity).apply { text = "Setting up your Linux"; textSize = 20f; setTypeface(null, Typeface.BOLD); setTextColor(TEXT); gravity = Gravity.CENTER; setPadding(0, dp(12), 0, dp(4)) })
+            addView(TextView(this@MainActivity).apply { text = "This can take a while. Keep the app open."; textSize = 13f; setTextColor(MUTED); gravity = Gravity.CENTER })
         }
-        root.addView(status); root.addView(progress); root.addView(tabScroll)
-        root.addView(chooser, LinearLayout.LayoutParams(-1, 0, 1f))
-        root.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f)); root.addView(input)
+        // chooser cards
+        chooser = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(TextView(this@MainActivity).apply { text = "Choose your Linux"; textSize = 24f; setTypeface(null, Typeface.BOLD); setTextColor(TEXT) })
+            addView(TextView(this@MainActivity).apply { text = "Pick how to get started. You can switch later with Reset."; textSize = 13f; setTextColor(MUTED); setPadding(0, dp(4), 0, dp(20)) })
+            addView(card("\u2B07\uFE0F", "Download Ubuntu", "Recommended \u00B7 Ubuntu 24.04 \u00B7 small download") { beginInstall(null) })
+            addView(card("\uD83D\uDCE6", "Use my own Linux", "arm64 root filesystem (.tar.gz, .tar.xz, .tar.bz2, .tar)") { pickFile() })
+            addView(card("\uD83D\uDCBF", "Use an ISO", "arm64 live ISO: Ubuntu, Debian, Kali") { pickIso() })
+        }
+        chooserHost = ScrollView(this).apply { addView(chooser); visibility = View.GONE; isVerticalScrollBarEnabled = false }
+        // terminal panel
+        output = TextView(this).apply {
+            setTextColor(Color.parseColor("#9BE9A8")); typeface = Typeface.MONOSPACE; textSize = fontSp
+            setTextIsSelectable(true); setLineSpacing(0f, 1.1f)
+        }
+        scroll = ScrollView(this).apply { addView(output); isVerticalScrollBarEnabled = false }
+        output.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> scroll.scrollTo(0, output.bottom) }
+        termPanel = FrameLayout(this).apply {
+            background = box(PANEL, 16, BORDER); setPadding(dp(12), dp(10), dp(12), dp(10)); visibility = View.GONE; addView(scroll)
+        }
+        // bottom bar: quick keys + input
+        input = EditText(this).apply {
+            setTextColor(TEXT); typeface = Typeface.MONOSPACE; textSize = 14f; hint = "type a command"; setHintTextColor(MUTED)
+            imeOptions = EditorInfo.IME_ACTION_SEND; inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            setSingleLine(); setBackgroundColor(Color.TRANSPARENT)
+            layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+            setOnEditorActionListener { _, _, _ -> doSend(); true }
+        }
+        val keys = LinearLayout(this)
+        for (k in listOf("/", "~", "-", "|", ">", "&", "*", "\"", "'", "\$")) {
+            keys.addView(chip(k, fg = TEXT) { input.text.insert(input.selectionStart.coerceAtLeast(0), k) })
+        }
+        keys.addView(chip("\u2191", fg = ACCENT) { histMove(-1) })
+        keys.addView(chip("\u2193", fg = ACCENT) { histMove(1) })
+        keys.addView(chip("Clear") { sessions.getOrNull(cur)?.buf?.setLength(0); output.text = "" })
+        keys.addView(chip("A\u2212") { fontSp = maxOf(9f, fontSp - 1); output.textSize = fontSp })
+        keys.addView(chip("A+") { fontSp = minOf(24f, fontSp + 1); output.textSize = fontSp })
+        keys.addView(chip("Copy") {
+            (getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(ClipData.newPlainText("terminal", output.text))
+            Toast.makeText(this, "Copied", Toast.LENGTH_SHORT).show()
+        })
+        val keysScroll = HorizontalScrollView(this).apply { addView(keys); isHorizontalScrollBarEnabled = false; setPadding(0, dp(10), 0, dp(8)) }
+        val sendBtn = TextView(this).apply {
+            text = "\u27A4"; textSize = 18f; setTextColor(Color.BLACK); gravity = Gravity.CENTER; background = box(ACCENT, 20)
+            layoutParams = LinearLayout.LayoutParams(dp(40), dp(40)); setOnClickListener { doSend() }
+        }
+        val inputRow = LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL; background = box(SURFACE, 24, BORDER); setPadding(dp(16), dp(4), dp(6), dp(4))
+            addView(TextView(this@MainActivity).apply { text = "\$"; typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD); setTextColor(ACCENT); textSize = 16f; setPadding(0, 0, dp(8), 0) })
+            addView(input); addView(sendBtn)
+        }
+        bottomBar = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE; addView(keysScroll); addView(inputRow) }
+
+        root.addView(header); root.addView(progress); root.addView(tabScroll)
+        root.addView(hero, LinearLayout.LayoutParams(-1, 0, 1f))
+        root.addView(chooserHost, LinearLayout.LayoutParams(-1, 0, 1f))
+        root.addView(termPanel, LinearLayout.LayoutParams(-1, 0, 1f))
+        root.addView(bottomBar)
         setContentView(root)
-        if (installed()) startShell() else { status.text = "Choose a Linux to use"; chooser.visibility = View.VISIBLE }
+        if (installed()) startShell() else { status.text = "Choose a Linux to use"; showChooser(true) }
     }
 
     private fun ui(f: () -> Unit) = runOnUiThread(f)
@@ -99,7 +227,7 @@ class MainActivity : Activity() {
     }
 
     private fun beginInstall(uri: Uri?) {
-        chooser.visibility = View.GONE; progress.visibility = View.VISIBLE; progress.isIndeterminate = false; progress.progress = 0
+        showChooser(false); progress.visibility = View.VISIBLE; progress.isIndeterminate = false; progress.progress = 0
         Thread {
             try {
                 if (uri != null) copyPicked(uri) else { archive.delete(); download() }
@@ -108,7 +236,7 @@ class MainActivity : Activity() {
                 ui { startShell() }
             } catch (e: Exception) {
                 if (!marker.exists()) rmrf(rootfs)
-                ui { status.text = "Error: ${e.message}"; progress.visibility = View.GONE; chooser.visibility = View.VISIBLE }
+                ui { status.text = "Error: ${e.message}"; progress.visibility = View.GONE; showChooser(true) }
             }
         }.start()
     }
@@ -282,11 +410,11 @@ class MainActivity : Activity() {
     }
 
     private fun fail(e: Exception) {
-        status.text = "Error: ${e.message}"; progress.visibility = View.GONE; chooser.visibility = View.VISIBLE
+        status.text = "Error: ${e.message}"; progress.visibility = View.GONE; showChooser(true)
     }
 
     private fun startIso(uri: Uri) {
-        chooser.visibility = View.GONE; progress.visibility = View.VISIBLE; progress.isIndeterminate = true
+        showChooser(false); progress.visibility = View.VISIBLE; progress.isIndeterminate = true
         status.text = "Reading ISO…"
         Thread {
             try {
@@ -301,7 +429,7 @@ class MainActivity : Activity() {
                 else ui {
                     AlertDialog.Builder(this).setTitle("Which system image?")
                         .setItems(items.map { "${it.name} (${it.size shr 20} MB)" }.toTypedArray()) { _, w -> Thread { runIsoInstall(uri, items, items[w]) }.start() }
-                        .setNegativeButton("Cancel") { _, _ -> status.text = "Choose a Linux to use"; progress.visibility = View.GONE; chooser.visibility = View.VISIBLE }
+                        .setNegativeButton("Cancel") { _, _ -> status.text = "Choose a Linux to use"; progress.visibility = View.GONE; showChooser(true) }
                         .show()
                 }
             } catch (e: Exception) { ui { fail(e) } }
@@ -382,10 +510,10 @@ class MainActivity : Activity() {
             .setMessage("All files inside it will be removed and you can choose another one.")
             .setPositiveButton("Delete") { _, _ ->
                 sessions.forEach { it.proc?.destroy() }; sessions.clear(); counter = 0
-                tabScroll.visibility = View.GONE; input.visibility = View.GONE; output.text = ""
+                tabScroll.visibility = View.GONE; bottomBar.visibility = View.GONE; termPanel.visibility = View.GONE; output.text = ""
                 status.text = "Deleting…"
                 Thread { rmrf(rootfs); marker.delete(); archive.delete()
-                    ui { status.text = "Choose a Linux to use"; chooser.visibility = View.VISIBLE } }.start()
+                    ui { status.text = "Choose a Linux to use"; showChooser(true) } }.start()
             }.setNegativeButton("Cancel", null).show()
     }
 
@@ -400,8 +528,8 @@ class MainActivity : Activity() {
     private var counter = 0
 
     private fun startShell() {
-        status.text = "Linux ready"; progress.visibility = View.GONE; chooser.visibility = View.GONE
-        input.visibility = View.VISIBLE; tabScroll.visibility = View.VISIBLE
+        status.text = "Linux ready"; progress.visibility = View.GONE; showChooser(false)
+        bottomBar.visibility = View.VISIBLE; termPanel.visibility = View.VISIBLE; hero.visibility = View.GONE; status.setTextColor(ACCENT); tabScroll.visibility = View.VISIBLE
         newSession()
     }
 
@@ -448,17 +576,10 @@ class MainActivity : Activity() {
 
     private fun refreshTabs() {
         tabs.removeAllViews()
-        sessions.forEachIndexed { i, s ->
-            tabs.addView(Button(this).apply {
-                text = s.name; isAllCaps = false
-                setTextColor(if (i == cur) Color.BLACK else Color.WHITE)
-                setBackgroundColor(if (i == cur) Color.GREEN else Color.DKGRAY)
-                setOnClickListener { select(i) }
-            })
-        }
-        tabs.addView(Button(this).apply { text = "+"; setOnClickListener { if (sessions.size < 8) newSession() } })
-        tabs.addView(Button(this).apply { text = "\u2715"; setOnClickListener { closeCurrent() } })
-        tabs.addView(Button(this).apply { text = "Reset"; isAllCaps = false; setOnClickListener { resetLinux() } })
+        sessions.forEachIndexed { i, s -> tabs.addView(chip(s.name, sel = i == cur) { select(i) }) }
+        tabs.addView(chip("+", fg = ACCENT) { if (sessions.size < 8) newSession() })
+        tabs.addView(chip("\u2715") { closeCurrent() })
+        tabs.addView(chip("Reset", fg = Color.parseColor("#FF7B72")) { resetLinux() })
     }
 
     private fun closeCurrent() {
@@ -470,7 +591,8 @@ class MainActivity : Activity() {
 
     private fun send(line: String) {
         val s = sessions.getOrNull(cur) ?: return
-        appendOut(s, "> $line")
+        if (line.isNotBlank()) { history.add(line.trim()); histIdx = history.size }
+        appendOut(s, "\u276F $line")
         Thread { try { s.stdin?.write(line.toByteArray()); s.stdin?.flush() } catch (_: Exception) {} }.start()
     }
 }
