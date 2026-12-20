@@ -530,7 +530,15 @@ class MainActivity : Activity() {
     private fun startShell() {
         status.text = "Linux ready"; progress.visibility = View.GONE; showChooser(false)
         bottomBar.visibility = View.VISIBLE; termPanel.visibility = View.VISIBLE; hero.visibility = View.GONE; status.setTextColor(ACCENT); tabScroll.visibility = View.VISIBLE
-        newSession()
+        if (hasStoragePerm()) newSession()
+        else requestPermissions(arrayOf(android.Manifest.permission.READ_EXTERNAL_STORAGE, android.Manifest.permission.WRITE_EXTERNAL_STORAGE), 3)
+    }
+
+    private fun hasStoragePerm() = checkSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE) == android.content.pm.PackageManager.PERMISSION_GRANTED
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == 3 && sessions.isEmpty()) newSession()
     }
 
     private fun newSession() {
@@ -538,12 +546,14 @@ class MainActivity : Activity() {
         val lib = applicationInfo.nativeLibraryDir
         val tmp = File(cacheDir, "proot").apply { mkdirs() }
         val hasBash = File(rootfs, "bin/bash").exists() || File(rootfs, "usr/bin/bash").exists()
-        val pb = ProcessBuilder(
-            "$lib/libproot.so", "--link2symlink", "-0", "-r", rootfs.path,
-            "-b", "/dev", "-b", "/proc", "-b", "/sys", "-w", "/root",
-            "/usr/bin/env", "-i", "HOME=/root", "TERM=dumb", "LANG=C.UTF-8",
-            "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", if (hasBash) "/bin/bash" else "/bin/sh", "-i"
-        )
+        val cmd = mutableListOf("$lib/libproot.so", "--link2symlink", "-0", "-r", rootfs.path, "-b", "/dev", "-b", "/proc", "-b", "/sys")
+        if (hasStoragePerm() && File("/storage/emulated/0").exists()) {
+            File(rootfs, "sdcard").mkdirs()
+            cmd += listOf("-b", "/storage/emulated/0:/sdcard")   // tablet storage shows up as /sdcard
+        }
+        cmd += listOf("-w", "/root", "/usr/bin/env", "-i", "HOME=/root", "TERM=dumb", "LANG=C.UTF-8",
+            "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", if (hasBash) "/bin/bash" else "/bin/sh", "-i")
+        val pb = ProcessBuilder(cmd)
         val libs = File(filesDir, "libs").apply { mkdirs() }
         File(libs, "libtalloc.so.2").let { if (!it.exists()) Files.createSymbolicLink(it.toPath(), File("$lib/libtalloc.so").toPath()) }
         pb.environment()["LD_LIBRARY_PATH"] = libs.path + ":" + lib
